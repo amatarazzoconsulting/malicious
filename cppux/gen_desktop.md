@@ -1,3 +1,749 @@
+# cppux-build Production Manual
+
+**Version 1.0 — Desktop, Kiosk, Touch-Grid, and Embedded Component Builder**
+
+This manual describes how to install, configure, and operate `cppux-build`, the command-line tool that turns a text-based desktop definition into a compiled CPPUX component. It covers every command-line option, every key of the desktop definition language, and the four component kinds the tool can produce: full desktop, restaurant kiosk, touch grid menu, and embedded device.
+
+---
+
+## Table of Contents
+
+1. [Purpose and scope](#1-purpose-and-scope)
+2. [Installation](#2-installation)
+3. [Quick start](#3-quick-start)
+4. [Command-line reference](#4-command-line-reference)
+5. [Build pipeline and exit codes](#5-build-pipeline-and-exit-codes)
+6. [Output layout](#6-output-layout)
+7. [The desktop definition language](#7-the-desktop-definition-language)
+8. [Component kinds](#8-component-kinds)
+9. [Font generation](#9-font-generation)
+10. [Logs and troubleshooting](#10-logs-and-troubleshooting)
+11. [Deployment](#11-deployment)
+12. [Appendix: complete schema reference](#12-appendix-complete-schema-reference)
+
+---
+
+## 1. Purpose and scope
+
+`cppux-build` reads a YAML desktop definition, validates it, generates C++ source that targets the CPPUX runtime library, optionally invokes `fontgen` to produce bitmap fonts, and invokes the C++ compiler and linker. Every child process's output is captured to a log file.
+
+The tool produces four kinds of component:
+
+| Kind | Intended use | Typical target |
+|---|---|---|
+| **Full desktop** | Taskbar, start menu, window manager, widgets | Desktop Linux, Windows, macOS |
+| **Kiosk** | Single locked application, no navigation | Restaurant ordering, information point |
+| **Touch grid** | Tile grid of applications, touch-first | Tablet menu, control panel |
+| **Embedded** | Single-purpose widget with sensor and relay controls | Thermostat, industrial HMI |
+
+The tool **does not** implement the CPPUX runtime. It generates code against it. The runtime library (`libcppux`) and its headers must be present at build time and on the target device.
+
+---
+
+## 2. Installation
+
+### 2.1 Requirements
+
+| Requirement | Minimum | Notes |
+|---|---|---|
+| C++ compiler | GCC 12 / Clang 16 / MSVC 19.30 | C++20 required |
+| CMake | 3.16 | For building the tool itself |
+| CPPUX runtime | 4.1 or later | Headers and `libcppux` |
+| `fontgen` | any | Only if `fonts.fontgen.enabled: true` |
+| Platform libraries | see below | Linked into the generated component |
+
+**Platform libraries by renderer:**
+
+| Platform | Renderer | Link libraries |
+|---|---|---|
+| Linux | `x11` | `-lX11` |
+| Linux | `wayland` | `-lwayland-client` |
+| Linux | `ttf` fonts | `-lfreetype -lfontconfig` |
+| Windows | any | `-luser32 -lgdi32 -ldwrite -lshcore` |
+| macOS | any | `-framework Cocoa -framework CoreText -framework CoreGraphics` |
+
+### 2.2 Building the tool
+
+```
+git clone <repository>/cppux-build
+cd cppux-build
+mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release
+cmake --build . --parallel
+```
+
+The binary is `build/cppux-build`. Copy it to a directory on your `PATH`.
+
+### 2.3 Verifying the installation
+
+```
+cppux-build --help
+```
+
+The help text lists every option. If the tool prints `unknown option`, you have an older binary.
+
+---
+
+## 3. Quick start
+
+Create a file `my_desktop.yml`:
+
+```yaml
+metadata:
+  name: "my_desktop"
+  version: "1.0.0"
+  theme: "flat"
+
+build:
+  cxx: g++
+  include: /opt/cppux/include
+  link: cppux
+
+targets:
+  platform: linux
+  renderer: x11
+
+pipeline:
+  width byte
+  scatter
+  diffuse
+  mix
+```
+
+Run:
+
+```
+cppux-build --input my_desktop.yml \
+            --out ./build \
+            --include-path /opt/cppux/include \
+            --lib-path /opt/cppux/lib \
+            --bin-dir ./bin \
+            --verbose
+```
+
+On success the tool exits 0 and prints the binary path. On failure it exits non-zero and the log at `./build/cppux.log` contains the compiler or fontgen output.
+
+---
+
+## 4. Command-line reference
+
+### 4.1 Synopsis
+
+```
+cppux-build --input FILE | --pipeline TEXT
+            [--app FILE]
+            [--out DIR] [--log FILE] [--verbose]
+            [--include-path DIR]... [--lib-path DIR]...
+            [--compiler BIN] [--linker BIN] [--bin-dir DIR]
+            [--target OS] [--renderer R] [--font-system S]
+            [--fontgen BIN]
+            [--single-header] [--server-mode]
+```
+
+### 4.2 Options
+
+| Option | Value | Default | Meaning |
+|---|---|---|---|
+| `--input` | path | — | Desktop definition file (YAML). Required unless `--pipeline` is used. |
+| `--pipeline` | text | — | Inline definition instead of a file. Mutually exclusive with `--input`. |
+| `--app` | path | — | Optional application markup (XML). Merged into the generated component. |
+| `--out` | dir | `./build` | Output root for generated sources, resources, and the log. |
+| `--log` | path | `<out>/cppux.log` | Log file path. Always written. |
+| `--verbose` | flag | off | Echo child process output to `stderr` as well as the log. |
+| `--include-path` | dir | — | C++ header search path. Repeatable. |
+| `--lib-path` | dir | — | Link library search path. Repeatable. |
+| `--compiler` | binary | `g++` | C++ compiler driver: `g++`, `clang++`, `cl`. |
+| `--linker` | binary | compiler driver | Override the linker (e.g. `ld.lld`, `gold`). |
+| `--bin-dir` | dir | `<out>/bin` | Where the compiled binary is written. |
+| `--target` | `windows`\|`linux`\|`macos` | host | Target operating system. |
+| `--renderer` | `native`\|`x11`\|`wayland`\|`qt`\|`gtk` | platform default | Rendering backend. |
+| `--font-system` | `ttf`\|`bitmap`\|`native` | platform default | Font source. |
+| `--fontgen` | binary | `fontgen` | Path to the `fontgen` executable. |
+| `--single-header` | flag | off | Emit one `cppux_single.hpp` instead of split headers. |
+| `--server-mode` | flag | off | Generate a client that connects to a running desktop manager over shared memory. |
+| `--help` | flag | — | Print usage and exit 0. |
+
+### 4.3 Command-line precedence
+
+Command-line options override the corresponding keys in the YAML file. For example, `--renderer wayland` overrides `target.renderer` from the file. The include and lib paths are **additive**: the CLI paths are appended to any paths declared in `build.include_paths` and `build.lib_paths`.
+
+### 4.4 Platform defaults
+
+If `--target`, `--renderer`, or `--font-system` are not supplied and the YAML does not declare them, the tool chooses:
+
+| Host | `target` | `renderer` | `font-system` |
+|---|---|---|---|
+| Linux | `linux` | `x11` | `ttf` |
+| Windows | `windows` | `native` | `native` |
+| macOS | `macos` | `native` | `native` |
+
+---
+
+## 5. Build pipeline and exit codes
+
+### 5.1 Stages
+
+The tool runs five stages in order. Each stage writes a `# ===== name =====` section to the log.
+
+1. **load** — read the YAML file, parse it, apply defaults, merge CLI overrides.
+2. **validate** — check semantic rules. Fatal issues abort; warnings are logged and the build continues.
+3. **emit** — write `<c>_core.hpp`, `<c>_main.cpp`, and `resources/manifest.json` to `--out`.
+4. **fontgen** — if `fonts.fontgen.enabled: true`, run `fontgen` for each family and point-size range.
+5. **compile** — invoke the compiler driver with the generated sources, include paths, library paths, and platform link libraries.
+
+### 5.2 Exit codes
+
+| Code | Meaning | What to check |
+|---|---|---|
+| `0` | Success | Binary path is printed and logged |
+| `1` | Parse or validation error | Log section `load` or `validate` |
+| `2` | Command-line error | Usage message on `stderr` |
+| `4` | Compiler or linker failure | Log section `compile` |
+| `5` | `fontgen` failure | Log section `fontgen` |
+
+### 5.3 Partial output
+
+If a stage fails, later stages do not run. Files written by earlier stages remain in `--out`; they are valid but incomplete. The tool does not delete them, so you can inspect the generated header after a compile failure.
+
+---
+
+## 6. Output layout
+
+```
+<out>/
+  <c>_core.hpp              generated DOM construction, theme, kind dispatch
+  <c>_main.cpp              generated entry point (local or server mode)
+  resources/
+    manifest.json           asset and font index
+  fonts/                    fontgen output (when enabled)
+  cppux.log                 full build log
+<bin-dir>/
+  <c>                       compiled binary (or <c>.exe on Windows)
+```
+
+`<c>` is the `metadata.name` value with any non-alphanumeric character replaced by `_`.
+
+The generated sources are self-contained apart from `cppux.h`. They can be committed to version control and rebuilt without the tool, which is useful for reproducible builds.
+
+---
+
+## 7. The desktop definition language
+
+The definition is a YAML document. It has a required `metadata` section and several optional sections. Every section below is described with its keys, their types, their defaults, and the semantics the tool assigns.
+
+### 7.1 `metadata` (required)
+
+```yaml
+metadata:
+  name: "my_desktop"
+  version: "1.0.0"
+  theme: "flat"
+  description: "Optional human-readable text"
+```
+
+| Key | Type | Required | Meaning |
+|---|---|---|---|
+| `name` | string | yes | Component name. Used for the output symbol prefix and binary name. |
+| `version` | semver string | no (default `1.0.0`) | Recorded in the manifest and the generated header. |
+| `theme` | `modern`\|`classic`\|`flat`\|`material` | no (default `flat`) | Base theme preset. Overridden by `theme.colors`. |
+| `description` | string | no | Free text; copied to the manifest. |
+
+The `name` is sanitised for C++ identifiers: spaces and punctuation become underscores, and a leading digit is prefixed with an underscore.
+
+### 7.2 `kind`
+
+```yaml
+kind: full_desktop   # or: kiosk, touch_grid, embedded
+```
+
+Selects the component kind. If omitted, the tool infers it from the presence of the `kiosk`, `grid`, or `embedded` section. If none is present, `full_desktop` is assumed. See [section 8](#8-component-kinds) for the behaviour of each kind.
+
+### 7.3 `assets`
+
+```yaml
+assets:
+  base_directory: ./assets
+  icon_set: "hicolor"
+  relative_paths: true
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `base_directory` | path | `./assets` | Root for all relative asset references. |
+| `icon_set` | string | `hicolor` | Icon theme name. Copied to the manifest. |
+| `relative_paths` | bool | `true` | If true, manifest paths are relative to the output directory. |
+
+The tool does not copy asset files. It records the directory in the manifest so the runtime can locate them.
+
+### 7.4 `window_manager`
+
+```yaml
+window_manager:
+  type: compositing
+  default_behavior: click_to_focus
+  animations:
+    window_open:   { duration_ms: 300, easing: "ease-out-cubic", effect: fade }
+    window_close:  { duration_ms: 200, easing: "ease-in-cubic",  effect: fade }
+    window_minimize: { duration_ms: 250, effect: slide_to_taskbar }
+    workspace_switch: { duration_ms: 400, effect: slide }
+  keybindings:
+    - { action: close_window,    keys: "Alt+F4" }
+    - { action: minimize_window, keys: "Super+H" }
+    - { action: tile_left,       keys: "Super+Left" }
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `type` | `compositing`\|`stacking`\|`tiling` | Compositing model. Embedded and kiosk default to `stacking`. |
+| `default_behavior` | `focus_follows_mouse`\|`click_to_focus` | Focus policy. |
+| `animations.<event>` | map | One entry per event. `effect` is free text the runtime interprets. |
+| `animations.*.duration_ms` | int | Animation length in milliseconds. |
+| `animations.*.easing` | string | Easing curve name. |
+| `keybindings` | list of `{action, keys}` | Action bindings. `action` is a semantic name the shell parses at startup. |
+
+The `window_manager` section is ignored for `embedded` components, which have no window manager.
+
+### 7.5 `desktop_shell`
+
+The shell has three parts: taskbar, start menu, and system panel, plus an optional widget list.
+
+#### 7.5.1 `desktop_shell.taskbar`
+
+```yaml
+desktop_shell:
+  taskbar:
+    position: bottom
+    autohide: false
+    height_px: 48
+    background: "#1E1E1E"
+    items:
+      - { type: app_launcher, icon: app_grid }
+      - { type: taskbar_buttons }
+      - { type: system_tray }
+      - { type: clock }
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `position` | `bottom`\|`top`\|`left`\|`right` | `bottom` | Edge the taskbar is attached to. |
+| `autohide` | bool | `false` | Hide when not hovered. |
+| `height_px` | int | `48` | Taskbar thickness. |
+| `background` | `#RRGGBB` | `#1E1E1E` | Background colour. |
+| `items` | list of `{type, icon?}` | empty | Ordered list of shell widgets. |
+
+Recognised `type` values: `app_launcher`, `taskbar_buttons`, `system_tray`, `clock`, `volume`, `network`. The order in the list is the layout order.
+
+#### 7.5.2 `desktop_shell.start_menu`
+
+```yaml
+start_menu:
+  type: classic
+  categories: [Accessories, Development, Graphics, Multimedia, Office, System, Utilities]
+  recent_apps: 10
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `type` | `classic`\|`modern`\|`grid` | `classic` | Menu layout algorithm. |
+| `categories` | list of strings | empty | Category names the application storage buckets apps into. |
+| `recent_apps` | int | `10` | Number of recently used applications to show. |
+
+#### 7.5.3 `desktop_shell.system_panel`
+
+```yaml
+system_panel:
+  show_clock: true
+  show_date: true
+  show_weather: false
+  show_notifications: true
+  transparency: 0.95
+```
+
+All keys are optional with the defaults shown. `transparency` is a float in `[0, 1]`; the compositor uses it as the panel opacity.
+
+#### 7.5.4 `desktop_shell.widgets`
+
+```yaml
+widgets:
+  - { type: clock, format: "HH:mm", location: top_right }
+  - { type: system_monitor, show: "cpu,memory,disk" }
+  - { type: weather, enabled: false }
+```
+
+Each widget is a `type` plus arbitrary key/value parameters. The tool copies the parameters verbatim into the generated code; the runtime interprets them. Recognised types include `clock`, `calendar`, `system_monitor`, `weather`. Unknown types are passed through without error so custom widgets can be added.
+
+### 7.6 `applications`
+
+This section defines the **application storage** — how the desktop discovers installed applications — and how they are presented.
+
+```yaml
+applications:
+  storage:
+    format: desktop_entries
+    scan_directories:
+      - /usr/share/applications
+      - ~/.local/share/applications
+      - ./apps
+    cache_file: ~/.cache/cppux/app_cache
+  launcher:
+    show_grid: true
+    columns: 5
+    icon_size_px: 64
+    show_labels: true
+  menu:
+    show_descriptions: true
+    show_icons: true
+    group_by_category: true
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `storage.format` | `desktop_entries`\|`cppux_manifest` | `desktop_entries` | `desktop_entries` scans freedesktop `.desktop` files. `cppux_manifest` reads a custom JSON manifest. |
+| `storage.scan_directories` | list of paths | empty | Directories to scan. `~` is expanded by the runtime. |
+| `storage.cache_file` | path | empty | Cache for the scan result. If absent, the scan is repeated each start. |
+| `launcher.show_grid` | bool | `true` | Use a grid launcher. |
+| `launcher.columns` | int | `5` | Grid columns. |
+| `launcher.icon_size_px` | int | `64` | Tile icon size. |
+| `launcher.show_labels` | bool | `true` | Show application names under icons. |
+| `menu.show_descriptions` | bool | `true` | Show descriptions in the start menu. |
+| `menu.show_icons` | bool | `true` | Show icons in the start menu. |
+| `menu.group_by_category` | bool | `true` | Group entries by their category. |
+
+The application storage is the object the start menu and the touch grid query for their lists. It is populated at runtime; the tool generates the scanner call, not the list.
+
+### 7.7 `theme`
+
+```yaml
+theme:
+  colors:
+    primary: "#0078D4"
+    secondary: "#005A9E"
+    accent: "#0078D4"
+    background: "#FFFFFF"
+    surface: "#F5F5F5"
+    text_primary: "#000000"
+    text_secondary: "#666666"
+  fonts:
+    default: system_font
+    monospace: monospace_font
+    title_size_pt: 16
+    body_size_pt: 11
+  spacing:
+    margin_base: 8
+    padding_base: 8
+    border_radius: 4
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `colors.*` | `#RRGGBB` | Named colours. Unknown names are passed through. |
+| `fonts.default` | logical name | Resolved by the font manager. |
+| `fonts.monospace` | logical name | Resolved by the font manager. |
+| `fonts.title_size_pt` | number | Title text size in points. |
+| `fonts.body_size_pt` | number | Body text size in points. |
+| `spacing.margin_base` | int | Base margin in pixels. |
+| `spacing.padding_base` | int | Base padding in pixels. |
+| `spacing.border_radius` | int | Corner radius in pixels. |
+
+Colours that are not valid `#RRGGBB` produce a warning. Font logical names are resolved through the font backend chain; `system_font` becomes the first family in the `font_request`.
+
+### 7.8 `fonts`
+
+```yaml
+fonts:
+  system: bitmap
+  fontgen:
+    work_directory: ./fonts
+    output_format: bitmap
+    point_sizes: [8, 10, 12, 14, 16, 18, 20, 24]
+    font_names: [system, monospace, decorative]
+    bitmap_filter: lanczos3
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `system` | `ttf`\|`bitmap`\|`native` | `native` | Font source for the component. |
+| `fontgen.work_directory` | path | `./fonts` | Where `fontgen` writes its output. |
+| `fontgen.output_format` | `bitmap`\|`ttf` | `bitmap` | Output format. |
+| `fontgen.point_sizes` | list of int | `[8,10,12,14,16]` | Point sizes to generate. Each must be in `[4, 256]`. |
+| `fontgen.font_names` | list of strings | `[system]` | Families to generate. |
+| `fontgen.bitmap_filter` | `lanczos3`\|`bilinear`\|`nearest` | `lanczos3` | Resampling filter used when scaling bitmap glyphs. |
+
+Setting `fonts.system: bitmap` without `fontgen.enabled` produces a warning: the component falls back to the builtin font backend. The `fontgen` stage runs only when this section is present.
+
+### 7.9 `kiosk`
+
+```yaml
+kiosk:
+  primary_app: "/opt/menu/ordering"
+  home_url: ""
+  hide_taskbar: true
+  hide_cursor: false
+  idle_return_seconds: 45
+  pin_exit: true
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `primary_app` | path | empty | Application to launch fullscreen. |
+| `home_url` | URL | empty | Web view URL, if the kiosk hosts a web application. |
+| `hide_taskbar` | bool | `true` | Hide the taskbar. |
+| `hide_cursor` | bool | `false` | Hide the mouse pointer. |
+| `idle_return_seconds` | int | `30` | Return to the home screen after this many seconds of inactivity. `0` disables. |
+| `pin_exit` | bool | `false` | Require administrative action to exit. |
+
+A kiosk must declare either `primary_app` or `home_url`. Declaring neither is a fatal validation error.
+
+### 7.10 `grid`
+
+```yaml
+grid:
+  columns: 4
+  rows: 3
+  tile_gap_px: 16
+  paging: true
+  swipe: true
+  tile_shape: rounded
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `columns` | int | `4` | Tiles per row. Must be `> 0`. |
+| `rows` | int | `3` | Tiles per column. Must be `> 0`. |
+| `tile_gap_px` | int | `12` | Gap between tiles. |
+| `paging` | bool | `true` | Allow scrolling to more pages of tiles. |
+| `swipe` | bool | `true` | Allow swipe navigation on touch screens. |
+| `tile_shape` | `square`\|`rounded`\|`circle` | `rounded` | Tile corner style. |
+
+A grid larger than 64 tiles produces a warning suggesting paging.
+
+### 7.11 `embedded`
+
+```yaml
+embedded:
+  device_model: thermostat
+  min_temp_c: 5.0
+  max_temp_c: 30.0
+  step_c: 0.5
+  sensors: [room, outdoor]
+  relays: [heat, cool, fan]
+  refresh_ms: 500
+  has_touch: true
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `device_model` | string | `thermostat` | Model name recorded in the generated header. |
+| `min_temp_c` | number | `5.0` | Lower bound of the controlled range. |
+| `max_temp_c` | number | `30.0` | Upper bound. Must be greater than `min_temp_c`. |
+| `step_c` | number | `0.5` | Increment for the +/− controls. Must be `> 0`. |
+| `sensors` | list of strings | empty | Sensor identifiers. Each generates a `reading` widget. |
+| `relays` | list of strings | empty | Relay identifiers. Each generates a `relay_toggle` widget. |
+| `refresh_ms` | int | `1000` | Sensor polling interval. Must be at least `50`. |
+| `has_touch` | bool | `true` | Whether the device has a touch screen. |
+
+The `embedded` section is specific to the temperature-controller example. Other embedded devices can use the same structure: `sensors` become read-only readings, `relays` become toggles, and the +/− buttons drive a single bounded numeric value.
+
+### 7.12 `build`
+
+```yaml
+build:
+  cxx: g++
+  linker: ""
+  include: [/opt/cppux/include]
+  lib: [/opt/cppux/lib]
+  link: [cppux, m]
+  standard: c++20
+  optimization: O2
+  bin_dir: ./bin
+  single_header: false
+  server_mode: false
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `cxx` | binary | `g++` | Compiler driver. |
+| `linker` | binary | compiler driver | Linker override. |
+| `include` | list of paths | empty | Header search paths. |
+| `lib` | list of paths | empty | Library search paths. |
+| `link` | list of library names | empty | Libraries to link. |
+| `standard` | string | `c++20` | C++ standard. |
+| `optimization` | `O0`\|`O1`\|`O2`\|`O3`\|`Os` | `O2` | Optimisation level. |
+| `bin_dir` | path | `./bin` | Binary output directory. |
+| `single_header` | bool | `false` | Emit one combined header. |
+| `server_mode` | bool | `false` | Generate a client for a running desktop manager. |
+
+CLI options override these keys. CLI `--include-path` and `--lib-path` are appended to `include` and `lib`.
+
+### 7.13 `target`
+
+```yaml
+target:
+  platform: linux
+  renderer: x11
+  font_system: ttf
+  shared_memory: true
+  multithreaded: true
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `platform` | `windows`\|`linux`\|`macos` | host | Target operating system. |
+| `renderer` | `native`\|`x11`\|`wayland`\|`qt`\|`gtk` | platform default | Rendering backend. |
+| `font_system` | `ttf`\|`bitmap`\|`native` | platform default | Font source. |
+| `shared_memory` | bool | `true` | Allow server-mode shared-memory transport. |
+| `multithreaded` | bool | `true` | Whether the generated component may run its stage runners on worker threads. |
+
+Combinations that are rejected: `x11` or `wayland` on Windows or macOS.
+
+---
+
+## 8. Component kinds
+
+The `kind` key changes what the generated `build_desktop` function does. The other sections are read but may be ignored by a kind.
+
+### 8.1 `full_desktop`
+
+Generates a taskbar, start menu, system panel, and widgets. Requires `desktop_shell` and, optionally, `applications` and `window_manager`. The generated entry point creates a decorated window of 1280×720 and runs the standard event loop.
+
+### 8.2 `kiosk`
+
+Generates a locked fullscreen application. The generated entry point creates an undecorated 800×480 window, calls `launch_primary` or loads the `home_url` in a web view, enables kiosk mode, hides the cursor if requested, sets the idle-return timer, and pins the exit if requested.
+
+Required: `kiosk.primary_app` or `kiosk.home_url`. All `desktop_shell` sections are ignored.
+
+### 8.3 `touch_grid`
+
+Generates a tile grid driven by the application storage. The generated entry point creates a window, builds a grid with the requested `columns`, `rows`, and `tile_gap_px`, calls the application scanner, and creates one `grid_tile` per application. Paging and swipe are passed through to the runtime.
+
+Required: `grid`. The `applications.storage` section supplies the tile list.
+
+### 8.4 `embedded`
+
+Generates a single-purpose control panel. The generated entry point creates an undecorated 800×480 window, sets the refresh interval, creates one `reading` widget per sensor, one `relay_toggle` per relay, and +/− buttons that drive a bounded numeric value.
+
+Required: `embedded`. The `device_model` field is recorded but does not change the generated layout; the layout is driven by `sensors` and `relays`.
+
+---
+
+## 9. Font generation
+
+### 9.1 When `fontgen` runs
+
+The `fontgen` stage runs only when `fonts.fontgen` is present in the definition. It is not triggered by `--font-system bitmap` alone; that flag only selects the runtime font path.
+
+### 9.2 Invocation
+
+For each family in `fontgen.font_names`, the tool runs:
+
+```
+<fontgen> --work-directory <out>/fonts \
+          --font-name <family> \
+          --point-sizes <p1,p2,...> \
+          --output <out>/fonts \
+          --filter <bitmap_filter> \
+          --format <output_format>
+```
+
+The child process's output is written to the log. A non-zero exit code aborts the build with exit code `5`.
+
+### 9.3 Output
+
+`fontgen` writes its output to `<out>/fonts`. The manifest records the family names and point sizes so the runtime can load them. If `fontgen` is unavailable or fails, the component still builds (unless `fonts.fontgen` is present, in which case it does not), and falls back to the builtin font backend at runtime.
+
+### 9.4 Bitmap filter
+
+The `bitmap_filter` key controls how the runtime resamples bitmap glyphs when scaling. `lanczos3` gives the sharpest result at the cost of some sharpening halo; `bilinear` is the middle ground; `nearest` preserves the pixel grid and is appropriate for very small sizes or retro themes.
+
+---
+
+## 10. Logs and troubleshooting
+
+### 10.1 Log structure
+
+The log is a plain text file with timestamped lines and `# ===== section =====` markers. Each child process invocation produces two `CMD` lines: one before the run with `exit=0` as a placeholder, and one after with the real exit code. The child's combined `stdout` and `stderr` appear between them.
+
+### 10.2 Common failures
+
+| Symptom | Exit code | Likely cause | Fix |
+|---|---|---|---|
+| `YAML line N: tab character is not allowed` | 1 | A tab was used for indentation | Replace tabs with spaces |
+| `missing key 'X' at line N` | 1 | A required key is absent | Add the key or remove the section |
+| `target.renderer 'x11' is not available on windows` | 1 | Renderer and platform mismatch | Use `native` or `qt` on Windows |
+| `kiosk requires kiosk.primary_app or kiosk.home_url` | 1 | Kiosk with no content | Add one of the two keys |
+| `embedded.min_temp_c must be < embedded.max_temp_c` | 1 | Inverted range | Swap the bounds |
+| `fontgen failed for family 'X'` | 5 | `fontgen` missing or bad arguments | Check the log section; verify `--fontgen` path |
+| `compile failed` | 4 | Missing header, link library, or syntax error in a custom `declares` block | Read the compiler output in the log |
+
+### 10.3 Inspecting partial output
+
+After a validation failure the generated header is not written. After a compile failure the header and main source are present and can be inspected. The generated files are ordinary C++ and can be edited by hand for debugging, but they are overwritten on the next run of the tool.
+
+### 10.4 Reproducing a build
+
+The tool writes the exact compiler command line to the log. To reproduce a failed build outside the tool, copy the `CMD` line and run it in the output directory. The generated sources are in the same directory, so the command works as written.
+
+---
+
+## 11. Deployment
+
+### 11.1 Runtime dependencies
+
+The compiled binary depends on:
+
+- `libcppux` (or the static library),
+- the platform libraries for the selected renderer,
+- the font backend libraries (`libfreetype`, `libfontconfig` on Linux when `ttf`),
+- the generated `resources/` directory, which must be shipped alongside the binary or installed to a path the runtime searches.
+
+### 11.2 Server mode
+
+A component built with `--server-mode` does not link a device backend. It connects to a running CPPUX desktop manager through the shared-memory segment named by `SHM_PREFIX` (`/cppux_0` by default). The desktop manager must be running before the component starts; if it is not, the component exits with code `2` and prints `cppux: no desktop manager found`.
+
+Server mode is appropriate for thin clients and for multiple applications sharing one compositor. Local mode is appropriate for single-application appliances and embedded devices.
+
+### 11.3 Embedded deployment
+
+For an embedded device, the recommended configuration is:
+
+- `kind: embedded`
+- `target.platform: linux`, `target.renderer: wayland`
+- `build.optimization: Os`
+- `fonts.system: bitmap` with a small `point_sizes` list
+- `--single-header` if the device has no room for the full runtime headers
+
+Cross-compilation is done by passing the cross-compiler as `--compiler` and the target sysroot's include and lib paths as `--include-path` and `--lib-path`. The tool does not set `--sysroot` itself; add it to the compiler's environment (for example `CC="arm-linux-gnueabihf-g++ --sysroot=/opt/sysroot"`).
+
+---
+
+## 12. Appendix: complete schema reference
+
+### 12.1 Top-level keys
+
+| Key | Required | Type |
+|---|---|---|
+| `metadata` | yes | map |
+| `kind` | no | enum |
+| `assets` | no | map |
+| `window_manager` | no | map |
+| `desktop_shell` | no | map |
+| `applications` | no | map |
+| `theme` | no | map |
+| `fonts` | no | map |
+| `kiosk` | for kiosk | map |
+| `grid` | for touch_grid | map |
+| `embedded` | for embedded | map |
+| `build` | no | map |
+| `target` | no | map |
+
+### 12.2 Enumerations
+
+| Name | Values |
+|---|---|
+| `kind` | `full_desktop`, `kiosk`, `touch_grid`, `embedded` |
+| `metadata.theme` | `modern`, `classic`, `flat`, `material` |
+| `window_manager.type` |
+
 # CPPUX Build Tool — Complete Design and Source Code
 
 This is the full design of `cppux-build`, extended to cover the three new use cases you added: restaurant kiosk, touch grid menu, and embedded device (temperature controller with touch UI). The source is organized as a real project that compiles with `g++` or `clang++` on Linux, with conditionals for Windows and macOS.
